@@ -1,0 +1,16 @@
+.git/
+.github/
+.vscode/
+.env
+.env.*
+!.env.example
+bin/
+dist/
+data/
+.local-data/
+tftsft/
+backend/target/
+backend/src/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

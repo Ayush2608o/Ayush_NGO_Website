@@ -36,7 +36,24 @@ document.addEventListener("DOMContentLoaded", () => {
   initGalleryFilters();
   initGalleryLightbox();
   initYearAndBackendStatus();
+  initPayUResult();
 });
+
+function initPayUResult() {
+  const params = new URLSearchParams(window.location.search);
+  const status = params.get("donation");
+  if (!status) return;
+  const requestId = params.get("requestId") || "";
+  if (status === "success" && requestId) {
+    const amount = Number(params.get("amount"));
+    const amountText = Number.isFinite(amount) ? `₹${amount.toLocaleString("en-IN")}` : "Donation";
+    showReceiptModal("Donor", "", amountText, requestId, "SUCCEEDED");
+    showToast("Thank you! PayU verified your donation.", "success");
+  } else {
+    showToast("PayU did not confirm the payment. No successful donation was recorded.", "error");
+  }
+  window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+}
 
 function initMobileNavigation() {
   const toggle = document.getElementById("mobileToggle");
@@ -296,19 +313,14 @@ function initDonationModal() {
       proceedPayBtn.disabled = true;
       proceedPayBtn.textContent = "Processing...";
       let checkoutOpened = false;
-      let paymentFinished = false;
       try {
         if (AyushState.frequency !== "one-time") {
           showToast("Monthly donations are coming soon.", "error");
           return;
         }
         const config = await window.AyushAPI.getPaymentConfig();
-        if (!config.success || !config.enabled || !config.keyId) {
+        if (!config.success || !config.enabled) {
           showToast("Online payments are not configured. Please contact the website administrator.", "error");
-          return;
-        }
-        if (!(await loadRazorpayCheckout())) {
-          showToast("Secure checkout could not load. Check your connection and try again.", "error");
           return;
         }
         const order = await window.AyushAPI.processDonation({
@@ -320,55 +332,26 @@ function initDonationModal() {
           donorEmail: emailVal,
           donorPhone: phoneVal
         });
-        if (!order.success || !order.orderId) {
-          showToast(order.message || "Could not start payment. Please try again.", "error");
+        if (!order.success || !order.payuUrl || !order.fields) {
+          showToast(order.message || "Could not start PayU checkout. Please try again.", "error");
           return;
         }
-        const checkout = new window.Razorpay({
-          key: order.keyId,
-          amount: order.amount,
-          currency: order.currency,
-          name: "Ayush NGO",
-          description: "Donation to Ayush NGO",
-          order_id: order.orderId,
-          prefill: { name: nameVal, email: emailVal, contact: phoneVal },
-          theme: { color: "#15803d" },
-          handler: async payment => {
-            paymentFinished = true;
-            proceedPayBtn.disabled = true;
-            proceedPayBtn.textContent = "Verifying payment...";
-            try {
-              const verified = await window.AyushAPI.verifyDonationPayment(payment);
-              if (!verified.success || verified.verified !== true) {
-                showToast("Payment verification failed. Please contact support if money was deducted.", "error");
-                return;
-              }
-              closeDonationModal();
-              showReceiptModal(nameVal, emailVal, `₹${amountVal.toLocaleString("en-IN")}`, order.requestId, "SUCCEEDED");
-              showToast("Thank you! Your donation was successful.", "success");
-            } catch (_) {
-              showToast("Payment verification failed. Please contact support if money was deducted.", "error");
-            } finally {
-              proceedPayBtn.disabled = false;
-              proceedPayBtn.textContent = "Donate Securely";
-            }
-          },
-          modal: { ondismiss: () => {
-            if (checkoutOpened && !paymentFinished) {
-              showToast("Payment cancelled or checkout closed. No successful payment was recorded.", "error");
-            }
-            proceedPayBtn.disabled = false;
-            proceedPayBtn.textContent = "Donate Securely";
-          } }
+        const form = document.createElement("form");
+        form.method = "post";
+        form.action = order.payuUrl;
+        form.acceptCharset = "UTF-8";
+        Object.entries(order.fields).forEach(([name, value]) => {
+          const input = document.createElement("input");
+          input.type = "hidden";
+          input.name = name;
+          input.value = String(value ?? "");
+          form.appendChild(input);
         });
-        checkout.on("payment.failed", () => {
-          paymentFinished = true;
-          showToast("Payment failed. Please contact support if money was deducted.", "error");
-        });
-        checkout.open();
+        document.body.appendChild(form);
         checkoutOpened = true;
+        form.submit();
       } catch (_) {
-        showToast("Could not start payment. Check your connection and try again.", "error");
+        showToast("Could not start PayU checkout. Check your connection and try again.", "error");
       } finally {
         if (!checkoutOpened) {
           proceedPayBtn.disabled = false;
@@ -377,17 +360,6 @@ function initDonationModal() {
       }
     });
   }
-}
-
-function loadRazorpayCheckout() {
-  if (window.Razorpay) return Promise.resolve(true);
-  return new Promise(resolve => {
-    const script = document.createElement("script");
-    script.src = "https://checkout.razorpay.com/v1/checkout.js";
-    script.onload = () => resolve(Boolean(window.Razorpay));
-    script.onerror = () => resolve(false);
-    document.head.appendChild(script);
-  });
 }
 
 function updateImpactExplainer() {

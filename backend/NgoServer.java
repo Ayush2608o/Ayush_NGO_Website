@@ -24,14 +24,19 @@ import java.util.List;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.math.BigDecimal;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 
 /**
  * =========================================================================
@@ -57,6 +62,9 @@ public class NgoServer {
     private static final Path WEB_ROOT = Paths.get(".").toAbsolutePath().normalize();
     private static final Path DATA_DIR = Paths.get(System.getenv().getOrDefault(
             "DATA_DIR", Paths.get(System.getProperty("user.home"), ".ayush-ngo-data").toString())).toAbsolutePath().normalize();
+    private static final Path DATABASE_FILE = DATA_DIR.resolve("ayushngo.sqlite");
+    private static final String DATABASE_URL = "jdbc:sqlite:" + DATABASE_FILE.toString().replace('\\', '/');
+    private static final Object DATABASE_LOCK = new Object();
     private static final String FRONTEND_ORIGIN = System.getenv().getOrDefault("FRONTEND_ORIGIN", "http://localhost:8080");
     private static final int MAX_REQUEST_BYTES = 16_384;
     private static final Map<String, AuthSession> AUTH_SESSIONS = new ConcurrentHashMap<>();
@@ -67,6 +75,8 @@ public class NgoServer {
         if (!Files.exists(DATA_DIR)) {
             Files.createDirectories(DATA_DIR);
         }
+        initializeDatabase();
+        migrateLegacyFiles();
 
         int selectedPort = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", selectedPort), 0);
@@ -83,7 +93,7 @@ public class NgoServer {
         server.createContext("/api/donate", new DonateHandler());
         server.createContext("/api/payment/config", new PaymentConfigHandler());
         server.createContext("/api/payment/order", new PaymentOrderHandler());
-        server.createContext("/api/payment/verify", new PaymentVerifyHandler());
+        server.createContext("/api/payment/return", new PaymentReturnHandler());
         server.createContext("/api/volunteer", new VolunteerHandler());
         server.createContext("/api/newsletter", new NewsletterHandler());
         server.createContext("/api/auth", new AuthHandler());
@@ -101,7 +111,7 @@ public class NgoServer {
         System.out.println(">>> All Pages     : http://localhost:" + selectedPort + "/showcase.html");
         System.out.println(">>> Health Check  : http://localhost:" + selectedPort + "/api/health");
         System.out.println(">>> Active Port   : " + selectedPort);
-        System.out.println(">>> Persistence   : Saved records written to " + DATA_DIR);
+        System.out.println(">>> Database      : " + DATABASE_FILE);
         System.out.println(">>> Press Ctrl + C to stop the server");
         System.out.println("===============================================================");
     }
@@ -151,17 +161,106 @@ public class NgoServer {
         return contentType != null && contentType.toLowerCase().startsWith("application/json");
     }
 
-    private static synchronized boolean appendToFile(String filename, String data) {
+    private static void initializeDatabase() throws IOException {
         try {
-            Path file = DATA_DIR.resolve(filename);
-            String entry = data + System.lineSeparator();
-            Files.writeString(file, entry, StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-            return true;
-        } catch (IOException e) {
-            System.err.println("Could not write submission to storage.");
+            Class.forName("org.sqlite.JDBC");
+            try (Connection connection = databaseConnection(); java.sql.Statement statement = connection.createStatement()) {
+                statement.execute("PRAGMA journal_mode=WAL");
+                statement.execute("CREATE TABLE IF NOT EXISTS app_records (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+                statement.execute("CREATE INDEX IF NOT EXISTS ix_app_records_category_id ON app_records(category, id)");
+                statement.execute("CREATE TABLE IF NOT EXISTS user_accounts (email TEXT PRIMARY KEY COLLATE NOCASE, encoded TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+                statement.execute("CREATE TABLE IF NOT EXISTS app_settings (setting TEXT PRIMARY KEY, value TEXT NOT NULL)");
+            }
+        } catch (Exception e) {
+            throw new IOException("Could not initialize the Ayush NGO database. Check SQLite driver and DATA_DIR permissions.", e);
+        }
+    }
+
+    private static Connection databaseConnection() throws SQLException {
+        Connection connection = DriverManager.getConnection(DATABASE_URL);
+        try (java.sql.Statement statement = connection.createStatement()) { statement.execute("PRAGMA busy_timeout=5000"); }
+        return connection;
+    }
+
+    private static void migrateLegacyFiles() throws IOException {
+        String[] legacyFiles = {"contacts.jsonl", "donations.jsonl", "volunteers.jsonl", "newsletter.jsonl"};
+        synchronized (DATABASE_LOCK) {
+            try (Connection connection = databaseConnection()) {
+                try (PreparedStatement check = connection.prepareStatement("SELECT 1 FROM app_settings WHERE setting=?")) {
+                    check.setString(1, "legacy_file_import_v1");
+                    try (ResultSet result = check.executeQuery()) { if (result.next()) return; }
+                }
+                connection.setAutoCommit(false);
+                try {
+                    try (PreparedStatement insertRecord = connection.prepareStatement("INSERT INTO app_records(category,payload) VALUES(?,?)")) {
+                        for (String fileName : legacyFiles) {
+                            Path legacy = DATA_DIR.resolve(fileName);
+                            if (!Files.exists(legacy)) legacy = WEB_ROOT.resolve("data").resolve(fileName);
+                            if (!Files.exists(legacy)) continue;
+                            String category = fileName.substring(0, fileName.length() - ".jsonl".length());
+                            for (String row : Files.readAllLines(legacy, StandardCharsets.UTF_8)) {
+                                if (row.isBlank()) continue;
+                                insertRecord.setString(1, category);
+                                insertRecord.setString(2, row);
+                                insertRecord.addBatch();
+                            }
+                        }
+                        insertRecord.executeBatch();
+                    }
+                    Path accountFile = DATA_DIR.resolve("accounts.tsv");
+                    if (Files.exists(accountFile)) {
+                        try (PreparedStatement insertAccount = connection.prepareStatement("INSERT OR IGNORE INTO user_accounts(email,encoded) VALUES(?,?)")) {
+                            for (String row : Files.readAllLines(accountFile, StandardCharsets.UTF_8)) {
+                                try {
+                                    Account account = AuthHandler.decode(row);
+                                    insertAccount.setString(1, account.email());
+                                    insertAccount.setString(2, row);
+                                    insertAccount.addBatch();
+                                } catch (RuntimeException ignored) { /* Skip malformed legacy account rows. */ }
+                            }
+                            insertAccount.executeBatch();
+                        }
+                    }
+                    try (PreparedStatement mark = connection.prepareStatement("INSERT INTO app_settings(setting,value) VALUES(?,?)")) {
+                        mark.setString(1, "legacy_file_import_v1");
+                        mark.setString(2, Instant.now().toString());
+                        mark.executeUpdate();
+                    }
+                    connection.commit();
+                } catch (Exception e) {
+                    connection.rollback();
+                    throw new IOException("Could not import existing NGO data into SQLite.", e);
+                }
+            } catch (SQLException e) { throw new IOException("Could not connect to the Ayush NGO database.", e); }
+        }
+    }
+
+    private static synchronized boolean appendToFile(String filename, String data) {
+        String category = switch (filename) {
+            case "contacts.jsonl" -> "contacts";
+            case "donations.jsonl" -> "donations";
+            case "volunteers.jsonl" -> "volunteers";
+            case "newsletter.jsonl" -> "newsletter";
+            default -> null;
+        };
+        if (category == null) return false;
+        try (Connection connection = databaseConnection(); PreparedStatement insert = connection.prepareStatement("INSERT INTO app_records(category,payload) VALUES(?,?)")) {
+            insert.setString(1, category);
+            insert.setString(2, data);
+            return insert.executeUpdate() == 1;
+        } catch (SQLException e) {
+            System.err.println("Could not save a record in the database.");
             return false;
         }
+    }
+
+    private static List<String> databaseRecords(String category) {
+        List<String> records = new java.util.ArrayList<>();
+        try (Connection connection = databaseConnection(); PreparedStatement query = connection.prepareStatement("SELECT payload FROM app_records WHERE category=? ORDER BY id")) {
+            query.setString(1, category);
+            try (ResultSet rows = query.executeQuery()) { while (rows.next()) records.add(rows.getString(1)); }
+        } catch (SQLException e) { System.err.println("Could not read records from the database."); }
+        return records;
     }
 
     private static String jsonString(String body, String field) {
@@ -432,16 +531,35 @@ public class NgoServer {
         }
     }
 
-    private static String razorpayKeyId() { return System.getenv().getOrDefault("RAZORPAY_KEY_ID", "").trim(); }
-    private static String razorpayKeySecret() { return System.getenv().getOrDefault("RAZORPAY_KEY_SECRET", "").trim(); }
-    private static boolean razorpayConfigured() { return !razorpayKeyId().isEmpty() && !razorpayKeySecret().isEmpty(); }
+    private static String payuKey() { return System.getenv().getOrDefault("PAYU_KEY", "").trim(); }
+    private static String payuSalt() { return System.getenv().getOrDefault("PAYU_SALT", "").trim(); }
+    private static boolean payuConfigured() { return !payuKey().isEmpty() && !payuSalt().isEmpty() && !payuApiBase().isEmpty(); }
+    private static String payuApiBase() {
+        String configured = System.getenv().getOrDefault("PAYU_API_BASE_URL", "").trim();
+        if (!configured.isEmpty()) return configured.replaceAll("/+$", "");
+        String mode = System.getenv().getOrDefault("PAYU_MODE", "test").trim();
+        if ("live".equalsIgnoreCase(mode)) return "https://secure.payu.in";
+        if ("test".equalsIgnoreCase(mode)) return "https://test.payu.in";
+        return "";
+    }
+    private static String publicApiBase() {
+        String configured = System.getenv().getOrDefault("PUBLIC_API_URL", "").trim().replaceAll("/+$", "");
+        if (!configured.isEmpty()) return configured;
+        if ("localhost".equalsIgnoreCase(System.getenv().getOrDefault("HOSTNAME", ""))) return "http://localhost:8085";
+        return "";
+    }
+    private static String payuHash(String input) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-512").digest(input.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest);
+    }
+    private static String formEncode(String value) { return URLEncoder.encode(value == null ? "" : value, StandardCharsets.UTF_8); }
     private static final HttpClient PAYMENT_HTTP = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10)).build();
 
     static class PaymentConfigHandler implements HttpHandler {
         @Override public void handle(HttpExchange ex) throws IOException {
             if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) { setCorsHeaders(ex); ex.sendResponseHeaders(204, -1); return; }
             if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) { sendJsonResponse(ex, 405, "{\"success\":false}"); return; }
-            sendJsonResponse(ex, 200, "{\"success\":true,\"enabled\":" + razorpayConfigured() + ",\"keyId\":" + AuthHandler.quote(razorpayKeyId()) + "}");
+            sendJsonResponse(ex, 200, "{\"success\":true,\"enabled\":" + payuConfigured() + "}");
         }
     }
 
@@ -449,7 +567,7 @@ public class NgoServer {
         @Override public void handle(HttpExchange ex) throws IOException {
             if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) { setCorsHeaders(ex); ex.sendResponseHeaders(204, -1); return; }
             if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJsonResponse(ex, 405, "{\"success\":false,\"message\":\"Method not allowed.\"}"); return; }
-            if (!razorpayConfigured()) { sendJsonResponse(ex, 503, "{\"success\":false,\"message\":\"Online payments are not configured yet.\"}"); return; }
+            if (!payuConfigured() || publicApiBase().isEmpty()) { sendJsonResponse(ex, 503, "{\"success\":false,\"message\":\"PayU is not configured yet. Ask the website administrator to add PayU credentials and the public API URL.\"}"); return; }
             String body;
             try { body = readRequestBody(ex); } catch (IOException e) { sendJsonResponse(ex, 413, "{\"success\":false,\"message\":\"Request too large.\"}"); return; }
             BigDecimal amount;
@@ -464,25 +582,24 @@ public class NgoServer {
             long minor;
             try { minor = amount.movePointRight(2).longValueExact(); } catch (ArithmeticException e) { sendJsonResponse(ex, 400, "{\"success\":false,\"message\":\"Amount is invalid.\"}"); return; }
             String requestId = "AYUSH-" + UUID.randomUUID();
-            String payload = "{\"amount\":" + minor + ",\"currency\":\"INR\",\"receipt\":" + AuthHandler.quote(requestId.substring(0, Math.min(40, requestId.length()))) + ",\"notes\":{\"donor_name\":" + AuthHandler.quote(name) + ",\"donor_email\":" + AuthHandler.quote(email) + ",\"donor_phone\":" + AuthHandler.quote(phone) + ",\"cause\":" + AuthHandler.quote(cause) + "}}";
+            String txnId = UUID.randomUUID().toString().replace("-", "");
+            String amountText = amount.setScale(2).toPlainString();
+            String productInfo = "Ayush NGO Donation";
+            String hashInput = payuKey() + "|" + txnId + "|" + amountText + "|" + productInfo + "|" + name + "|" + email
+                    + "|||||||||||" + payuSalt();
             try {
-                HttpRequest request = HttpRequest.newBuilder(URI.create("https://api.razorpay.com/v1/orders"))
-                        .timeout(java.time.Duration.ofSeconds(20)).header("Content-Type", "application/json")
-                        .header("Authorization", "Basic " + Base64.getEncoder().encodeToString((razorpayKeyId() + ":" + razorpayKeySecret()).getBytes(StandardCharsets.UTF_8)))
-                        .POST(HttpRequest.BodyPublishers.ofString(payload)).build();
-                HttpResponse<String> response = PAYMENT_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
-                String orderId = jsonString(response.body(), "id");
-                if (response.statusCode() < 200 || response.statusCode() >= 300 || orderId == null || !orderId.startsWith("order_")) {
-                    System.err.println("Razorpay order creation failed with HTTP " + response.statusCode());
-                    sendJsonResponse(ex, 502, "{\"success\":false,\"message\":\"The payment provider could not create an order. Please try again.\"}"); return;
-                }
+                String hash = payuHash(hashInput);
+                String callback = publicApiBase() + "/api/payment/return";
                 String record = "{\"requestId\":" + AuthHandler.quote(requestId) + ",\"donorName\":" + AuthHandler.quote(name) + ",\"donorEmail\":" + AuthHandler.quote(email) + ",\"donorPhone\":" + AuthHandler.quote(phone)
                         + ",\"cause\":" + AuthHandler.quote(cause) + ",\"amount\":" + amount.toPlainString() + ",\"currency\":" + AuthHandler.quote(currency)
-                        + ",\"frequency\":\"one-time\",\"status\":\"PENDING_PAYMENT\",\"razorpayOrderId\":" + AuthHandler.quote(orderId) + ",\"timestamp\":" + AuthHandler.quote(Instant.now().toString()) + "}";
+                        + ",\"frequency\":\"one-time\",\"status\":\"PENDING_PAYMENT\",\"payuTxnId\":" + AuthHandler.quote(txnId) + ",\"timestamp\":" + AuthHandler.quote(Instant.now().toString()) + "}";
                 if (!appendToFile("donations.jsonl", record)) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not save donation request.\"}"); return; }
-                sendJsonResponse(ex, 200, "{\"success\":true,\"requestId\":" + AuthHandler.quote(requestId) + ",\"orderId\":" + AuthHandler.quote(orderId) + ",\"amount\":" + minor + ",\"currency\":" + AuthHandler.quote(currency) + ",\"keyId\":" + AuthHandler.quote(razorpayKeyId()) + "}");
-            } catch (InterruptedException e) { Thread.currentThread().interrupt(); sendJsonResponse(ex, 503, "{\"success\":false,\"message\":\"Payment provider request was interrupted.\"}"); }
-            catch (Exception e) { System.err.println("Razorpay order request could not be completed."); sendJsonResponse(ex, 502, "{\"success\":false,\"message\":\"Could not reach the payment provider. Please try again.\"}"); }
+                String fields = "{\"key\":" + AuthHandler.quote(payuKey()) + ",\"txnid\":" + AuthHandler.quote(txnId) + ",\"amount\":" + AuthHandler.quote(amountText)
+                        + ",\"productinfo\":" + AuthHandler.quote(productInfo) + ",\"firstname\":" + AuthHandler.quote(name) + ",\"email\":" + AuthHandler.quote(email)
+                        + ",\"phone\":" + AuthHandler.quote(phone) + ",\"surl\":" + AuthHandler.quote(callback) + ",\"furl\":" + AuthHandler.quote(callback)
+                        + ",\"hash\":" + AuthHandler.quote(hash) + "}";
+                sendJsonResponse(ex, 200, "{\"success\":true,\"requestId\":" + AuthHandler.quote(requestId) + ",\"payuUrl\":" + AuthHandler.quote(payuApiBase() + "/_payment") + ",\"fields\":" + fields + "}");
+            } catch (Exception e) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not prepare the secure PayU checkout. Please try again.\"}"); }
         }
     }
 
@@ -491,69 +608,109 @@ public class NgoServer {
                 && phone.replaceAll("\\D", "").length() >= 7;
     }
 
-    static class PaymentVerifyHandler implements HttpHandler {
+    static class PaymentReturnHandler implements HttpHandler {
         @Override public void handle(HttpExchange ex) throws IOException {
             if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) { setCorsHeaders(ex); ex.sendResponseHeaders(204, -1); return; }
-            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendJsonResponse(ex, 405, "{\"success\":false}"); return; }
-            if (!razorpayConfigured()) { sendJsonResponse(ex, 503, "{\"success\":false,\"message\":\"Payments are not configured.\"}"); return; }
+            if (!"POST".equalsIgnoreCase(ex.getRequestMethod())) { sendHtmlResponse(ex, 405, "Payment response missing", false); return; }
+            if (!payuConfigured()) { sendHtmlResponse(ex, 503, "PayU is not configured", false); return; }
             String body;
-            try { body = readRequestBody(ex); } catch (IOException e) { sendJsonResponse(ex, 413, "{\"success\":false}"); return; }
-            String orderId = jsonString(body, "razorpay_order_id"), paymentId = jsonString(body, "razorpay_payment_id"), signature = jsonString(body, "razorpay_signature");
-            if (!isJsonRequest(ex) || !validJsonObject(body) || orderId == null || paymentId == null || signature == null || !paymentExists(orderId)) {
-                sendJsonResponse(ex, 400, "{\"success\":false,\"message\":\"Payment details could not be verified.\"}"); return;
-            }
+            try { body = readRequestBody(ex); } catch (IOException e) { sendHtmlResponse(ex, 413, "Payment response was too large", false); return; }
             try {
-                Mac mac = Mac.getInstance("HmacSHA256");
-                mac.init(new SecretKeySpec(razorpayKeySecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-                String expected = HexFormat.of().formatHex(mac.doFinal((orderId + "|" + paymentId).getBytes(StandardCharsets.UTF_8)));
-                if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII), signature.getBytes(StandardCharsets.US_ASCII))) {
-                    sendJsonResponse(ex, 400, "{\"success\":false,\"message\":\"Payment signature is invalid.\"}"); return;
+                Map<String, String> fields = parseForm(body);
+                String txnId = fields.get("txnid"), suppliedHash = fields.get("hash");
+                String record = findDonationRecordByTxnId(txnId);
+                if (record == null || suppliedHash == null || !payuKey().equals(fields.get("key"))
+                        || !new BigDecimal(jsonNumber(record, "amount")).setScale(2).toPlainString().equals(fields.get("amount"))
+                        || !"Ayush NGO Donation".equals(fields.get("productinfo"))
+                        || !emptyIfNull(jsonString(record, "donorName")).equals(fields.get("firstname"))
+                        || !emptyIfNull(jsonString(record, "donorEmail")).equals(fields.get("email"))) {
+                    sendHtmlResponse(ex, 400, "Payment details could not be verified", false); return;
                 }
-                String auth = "Basic " + Base64.getEncoder().encodeToString((razorpayKeyId() + ":" + razorpayKeySecret()).getBytes(StandardCharsets.UTF_8));
-                HttpRequest req = HttpRequest.newBuilder(URI.create("https://api.razorpay.com/v1/payments/" + paymentId)).timeout(java.time.Duration.ofSeconds(20)).header("Authorization", auth).GET().build();
-                HttpResponse<String> payment = PAYMENT_HTTP.send(req, HttpResponse.BodyHandlers.ofString());
-                if (payment.statusCode() < 200 || payment.statusCode() >= 300 || !orderId.equals(jsonString(payment.body(), "order_id")) || !"captured".equals(jsonString(payment.body(), "status"))) {
-                    sendJsonResponse(ex, 409, "{\"success\":false,\"message\":\"Payment is not captured yet. Please check again shortly.\"}"); return;
+                String status = fields.getOrDefault("status", "");
+                String reverse = payuSalt() + "|" + status + "||||||" + emptyIfNull(fields.get("udf5")) + "|" + emptyIfNull(fields.get("udf4"))
+                        + "|" + emptyIfNull(fields.get("udf3")) + "|" + emptyIfNull(fields.get("udf2")) + "|" + emptyIfNull(fields.get("udf1"))
+                        + "|" + emptyIfNull(fields.get("email")) + "|" + emptyIfNull(fields.get("firstname")) + "|" + emptyIfNull(fields.get("productinfo"))
+                        + "|" + emptyIfNull(fields.get("amount")) + "|" + emptyIfNull(txnId) + "|" + emptyIfNull(fields.get("key"));
+                String additional = fields.get("additional_charges");
+                if (additional != null && !additional.isBlank()) reverse = additional + "|" + reverse;
+                String expected = payuHash(reverse);
+                if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII), suppliedHash.getBytes(StandardCharsets.US_ASCII))) {
+                    sendHtmlResponse(ex, 400, "PayU payment response signature is invalid", false); return;
                 }
-                String paid = jsonNumber(payment.body(), "amount"), expectedAmount = findOrderAmount(orderId);
-                if (paid == null || expectedAmount == null || !paid.equals(expectedAmount) || !markDonationPaid(orderId, paymentId)) {
-                    sendJsonResponse(ex, 409, "{\"success\":false,\"message\":\"Payment amount could not be matched to the donation. Contact support before retrying.\"}"); return;
-                }
-                sendJsonResponse(ex, 200, "{\"success\":true,\"verified\":true,\"status\":\"SUCCEEDED\",\"paymentId\":" + AuthHandler.quote(paymentId) + ",\"message\":\"Payment verified successfully.\"}");
-            } catch (InterruptedException e) { Thread.currentThread().interrupt(); sendJsonResponse(ex, 503, "{\"success\":false,\"message\":\"Could not verify payment right now.\"}"); }
-            catch (Exception e) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not verify payment right now.\"}"); }
+                boolean paid = "success".equalsIgnoreCase(status) && "captured".equalsIgnoreCase(fields.get("unmappedstatus"));
+                String paymentId = fields.getOrDefault("mihpayid", "");
+                if (paid && !markDonationPaidByTxnId(txnId, paymentId)) { sendHtmlResponse(ex, 500, "Could not save verified payment", false); return; }
+                if (!paid) markDonationFailedByTxnId(txnId);
+                String requestId = jsonString(record, "requestId");
+                String redirect = FRONTEND_ORIGIN.replaceAll("/+$", "") + "/index.html?donation=" + (paid ? "success" : "failed") + "&requestId=" + formEncode(requestId)
+                        + "&amount=" + formEncode(jsonNumber(record, "amount"));
+                ex.getResponseHeaders().set("Location", redirect);
+                ex.sendResponseHeaders(303, -1);
+            } catch (Exception e) { sendHtmlResponse(ex, 500, "Could not verify PayU payment response", false); }
         }
     }
 
-    private static synchronized boolean paymentExists(String orderId) { return findDonationRecord(orderId) != null; }
-    private static synchronized String findOrderAmount(String orderId) {
-        String row = findDonationRecord(orderId); if (row == null) return null;
-        try { return new BigDecimal(jsonNumber(row, "amount")).movePointRight(2).longValueExact() + ""; } catch (Exception e) { return null; }
+    private static String emptyIfNull(String value) { return value == null ? "" : value; }
+    private static Map<String, String> parseForm(String body) {
+        Map<String, String> values = new java.util.HashMap<>();
+        for (String pair : body.split("&")) {
+            int split = pair.indexOf('=');
+            try { values.put(URLDecoder.decode(split < 0 ? pair : pair.substring(0, split), StandardCharsets.UTF_8), URLDecoder.decode(split < 0 ? "" : pair.substring(split + 1), StandardCharsets.UTF_8)); }
+            catch (IllegalArgumentException ignored) { }
+        }
+        return values;
     }
-    private static String findDonationRecord(String orderId) {
-        Path file = DATA_DIR.resolve("donations.jsonl");
-        try { if (!Files.exists(file)) return null; for (String row : Files.readAllLines(file, StandardCharsets.UTF_8)) if (orderId.equals(jsonString(row, "razorpayOrderId"))) return row; }
-        catch (IOException ignored) { }
+    private static void sendHtmlResponse(HttpExchange ex, int status, String message, boolean success) throws IOException {
+        String color = success ? "#167d3b" : "#b42318";
+        String html = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Ayush NGO Payment</title><main style='font:16px system-ui;max-width:560px;margin:12vh auto;padding:32px;border:1px solid #ddd;border-radius:16px'><h1 style='color:" + color + "'>" + message + "</h1><p>You can return to the Ayush NGO website.</p><a href='" + FRONTEND_ORIGIN + "'>Return to website</a></main>";
+        byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = ex.getResponseBody()) { out.write(bytes); }
+    }
+    private static String findDonationRecordByTxnId(String txnId) {
+        if (txnId == null) return null;
+        for (String row : databaseRecords("donations")) if (txnId.equals(jsonString(row, "payuTxnId"))) return row;
         return null;
     }
-    private static synchronized boolean markDonationPaid(String orderId, String paymentId) {
-        Path file = DATA_DIR.resolve("donations.jsonl"), temp = DATA_DIR.resolve("donations.jsonl.tmp");
-        try {
-            List<String> rows = Files.exists(file) ? Files.readAllLines(file, StandardCharsets.UTF_8) : new java.util.ArrayList<>();
-            boolean found = false;
-            for (int i = 0; i < rows.size(); i++) {
-                String row = rows.get(i);
-                if (!orderId.equals(jsonString(row, "razorpayOrderId"))) continue;
-                if ("SUCCEEDED".equals(jsonString(row, "status"))) return true;
-                row = row.substring(0, row.length() - 1) + ",\"status\":\"SUCCEEDED\",\"paymentId\":" + AuthHandler.quote(paymentId) + ",\"paidAt\":" + AuthHandler.quote(Instant.now().toString()) + "}";
-                rows.set(i, row); found = true; break;
-            }
-            if (!found) return false;
-            Files.write(temp, rows, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            try { Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); }
-            catch (java.nio.file.AtomicMoveNotSupportedException e) { Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING); }
-            return true;
-        } catch (IOException e) { return false; }
+    private static synchronized boolean markDonationPaidByTxnId(String txnId, String paymentId) {
+        return updateDonationByTxnId(txnId, paymentId, true);
+    }
+    private static synchronized void markDonationFailedByTxnId(String txnId) {
+        updateDonationByTxnId(txnId, "", false);
+    }
+    private static boolean updateDonationByTxnId(String txnId, String paymentId, boolean paid) {
+        if (txnId == null) return false;
+        synchronized (DATABASE_LOCK) {
+            try (Connection connection = databaseConnection()) {
+                connection.setAutoCommit(false);
+                try {
+                    long recordId = -1;
+                    String record = null;
+                    try (PreparedStatement query = connection.prepareStatement("SELECT id,payload FROM app_records WHERE category='donations' ORDER BY id"); ResultSet rows = query.executeQuery()) {
+                        while (rows.next()) {
+                            String row = rows.getString("payload");
+                            if (txnId.equals(jsonString(row, "payuTxnId"))) { recordId = rows.getLong("id"); record = row; break; }
+                        }
+                    }
+                    if (record == null) { connection.commit(); return false; }
+                    String status = jsonString(record, "status");
+                    if (paid && "SUCCEEDED".equals(status)) { connection.commit(); return true; }
+                    if (!paid && !"PENDING_PAYMENT".equals(status)) { connection.commit(); return false; }
+                    String updated = record.substring(0, record.length() - 1) + (paid
+                            ? ",\"status\":\"SUCCEEDED\",\"paymentId\":" + AuthHandler.quote(paymentId) + ",\"paidAt\":" + AuthHandler.quote(Instant.now().toString()) + "}"
+                            : ",\"status\":\"FAILED\"}");
+                    try (PreparedStatement update = connection.prepareStatement("UPDATE app_records SET payload=? WHERE id=?")) {
+                        update.setString(1, updated);
+                        update.setLong(2, recordId);
+                        boolean changed = update.executeUpdate() == 1;
+                        connection.commit();
+                        return changed;
+                    }
+                } catch (Exception e) { connection.rollback(); return false; }
+            } catch (SQLException e) { return false; }
+        }
     }
 
     // 8. Volunteer Handler (POST /api/volunteer)
@@ -626,7 +783,6 @@ public class NgoServer {
 
     static class AuthHandler implements HttpHandler {
         private static final int PASSWORD_ITERATIONS = 210_000;
-        private static final Path ACCOUNT_FILE = DATA_DIR.resolve("accounts.tsv");
 
         @Override public void handle(HttpExchange exchange) throws IOException {
             String method = exchange.getRequestMethod();
@@ -692,28 +848,24 @@ public class NgoServer {
 
         private static List<DonationRecord> accountDonations(String email) {
             List<DonationRecord> records = new java.util.ArrayList<>();
-            Path file = DATA_DIR.resolve("donations.jsonl");
-            if (!Files.exists(file)) return records;
-            try {
-                for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-                    try {
-                        if (!email.equalsIgnoreCase(jsonString(line, "donorEmail"))) continue;
-                        String currency = jsonString(line, "currency");
-                        String frequency = jsonString(line, "frequency");
-                        String cause = jsonString(line, "cause");
-                        String requestId = jsonString(line, "requestId");
-                        String status = jsonString(line, "status");
-                        java.math.BigDecimal amount = new java.math.BigDecimal(jsonNumber(line, "amount"));
-                        java.time.Instant createdAt;
-                        try { createdAt = java.time.Instant.parse(jsonString(line, "timestamp")); } catch (Exception ignored) { createdAt = java.time.Instant.EPOCH; }
-                        String item = "{\"id\":" + quote(requestId == null ? "" : requestId) + ",\"createdAt\":" + quote(createdAt.toString())
-                                + ",\"projectName\":" + quote(cause == null ? "General" : cause) + ",\"amount\":" + amount.toPlainString()
-                                + ",\"currency\":" + quote(currency == null ? "INR" : currency) + ",\"frequency\":" + quote(frequency == null ? "one-time" : frequency)
-                                + ",\"status\":" + quote(status == null ? "PENDING_PAYMENT" : status) + "}";
-                        records.add(new DonationRecord(item, status == null ? "PENDING_PAYMENT" : status, currency == null ? "INR" : currency, amount, createdAt));
-                    } catch (RuntimeException ignored) { /* Skip malformed or legacy donation rows. */ }
-                }
-            } catch (IOException e) { System.err.println("Could not read donation history."); }
+            for (String line : databaseRecords("donations")) {
+                try {
+                    if (!email.equalsIgnoreCase(jsonString(line, "donorEmail"))) continue;
+                    String currency = jsonString(line, "currency");
+                    String frequency = jsonString(line, "frequency");
+                    String cause = jsonString(line, "cause");
+                    String requestId = jsonString(line, "requestId");
+                    String status = jsonString(line, "status");
+                    java.math.BigDecimal amount = new java.math.BigDecimal(jsonNumber(line, "amount"));
+                    java.time.Instant createdAt;
+                    try { createdAt = java.time.Instant.parse(jsonString(line, "timestamp")); } catch (Exception ignored) { createdAt = java.time.Instant.EPOCH; }
+                    String item = "{\"id\":" + quote(requestId == null ? "" : requestId) + ",\"createdAt\":" + quote(createdAt.toString())
+                            + ",\"projectName\":" + quote(cause == null ? "General" : cause) + ",\"amount\":" + amount.toPlainString()
+                            + ",\"currency\":" + quote(currency == null ? "INR" : currency) + ",\"frequency\":" + quote(frequency == null ? "one-time" : frequency)
+                            + ",\"status\":" + quote(status == null ? "PENDING_PAYMENT" : status) + "}";
+                    records.add(new DonationRecord(item, status == null ? "PENDING_PAYMENT" : status, currency == null ? "INR" : currency, amount, createdAt));
+                } catch (RuntimeException ignored) { /* Skip malformed or legacy donation rows. */ }
+            }
             records.sort(java.util.Comparator.comparing(DonationRecord::createdAt).reversed());
             return records;
         }
@@ -793,17 +945,11 @@ public class NgoServer {
         }
 
         private static synchronized boolean replaceAccount(Account account) {
-            try {
-                List<String> lines = Files.exists(ACCOUNT_FILE) ? Files.readAllLines(ACCOUNT_FILE, StandardCharsets.UTF_8) : new java.util.ArrayList<>();
-                boolean replaced = false;
-                for (int i = 0; i < lines.size(); i++) {
-                    try { if (decode(lines.get(i)).email().equals(account.email())) { lines.set(i, encode(account)); replaced = true; break; } }
-                    catch (RuntimeException ignored) { /* Preserve malformed legacy rows. */ }
-                }
-                if (!replaced) return false;
-                Files.write(ACCOUNT_FILE, lines, StandardCharsets.UTF_8);
-                return true;
-            } catch (IOException e) { return false; }
+            try (Connection connection = databaseConnection(); PreparedStatement update = connection.prepareStatement("UPDATE user_accounts SET encoded=? WHERE email=?")) {
+                update.setString(1, encode(account));
+                update.setString(2, account.email());
+                return update.executeUpdate() == 1;
+            } catch (SQLException e) { return false; }
         }
 
         private void updateProfile(HttpExchange ex, String body, AuthSession s) throws IOException {
@@ -812,15 +958,11 @@ public class NgoServer {
             if (old == null || name == null || name.isBlank() || name.length() > 120) { sendJsonResponse(ex, 400, "{\"success\":false,\"message\":\"Enter a valid name.\"}"); return; }
             Account next = new Account(old.email(), name.trim(), safe(jsonString(body, "phone")), safe(jsonString(body, "address")), old.salt(), old.passwordHash());
             synchronized (AuthHandler.class) {
-                try {
-                    List<String> lines = Files.exists(ACCOUNT_FILE) ? Files.readAllLines(ACCOUNT_FILE, StandardCharsets.UTF_8) : new java.util.ArrayList<>();
-                    String replacement = encode(next);
-                    for (int i = 0; i < lines.size(); i++) {
-                        try { if (decode(lines.get(i)).email().equals(old.email())) { lines.set(i, replacement); break; } }
-                        catch (RuntimeException ignored) { /* Ignore blank or damaged legacy rows. */ }
-                    }
-                    Files.write(ACCOUNT_FILE, lines, StandardCharsets.UTF_8);
-                } catch (Exception e) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not save profile.\"}"); return; }
+                try (Connection connection = databaseConnection(); PreparedStatement update = connection.prepareStatement("UPDATE user_accounts SET encoded=? WHERE email=?")) {
+                    update.setString(1, encode(next));
+                    update.setString(2, old.email());
+                    if (update.executeUpdate() != 1) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not save profile.\"}"); return; }
+                } catch (SQLException e) { sendJsonResponse(ex, 500, "{\"success\":false,\"message\":\"Could not save profile.\"}"); return; }
             }
             sendJsonResponse(ex, 200, "{\"success\":true,\"user\":" + userJson(next) + "}");
         }
@@ -838,11 +980,19 @@ public class NgoServer {
         }
         private static synchronized Account find(String email) {
             if (email == null) return null;
-            try { if (!Files.exists(ACCOUNT_FILE)) return null; for (String line : Files.readAllLines(ACCOUNT_FILE, StandardCharsets.UTF_8)) { if (line == null || line.isBlank()) continue; try { Account a = decode(line); if (a.email().equals(email)) return a; } catch (RuntimeException ignored) { /* Continue past a damaged row. */ } } }
-            catch (Exception e) { System.err.println("Could not read local account store."); }
+            try (Connection connection = databaseConnection(); PreparedStatement query = connection.prepareStatement("SELECT encoded FROM user_accounts WHERE email=?")) {
+                query.setString(1, email);
+                try (ResultSet row = query.executeQuery()) { if (row.next()) return decode(row.getString(1)); }
+            } catch (Exception e) { System.err.println("Could not read the account database."); }
             return null;
         }
-        private static boolean save(Account a) { try { Files.createDirectories(DATA_DIR); Files.writeString(ACCOUNT_FILE, encode(a) + System.lineSeparator(), StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND); return true; } catch (IOException e) { return false; } }
+        private static boolean save(Account a) {
+            try (Connection connection = databaseConnection(); PreparedStatement insert = connection.prepareStatement("INSERT INTO user_accounts(email,encoded) VALUES(?,?)")) {
+                insert.setString(1, a.email());
+                insert.setString(2, encode(a));
+                return insert.executeUpdate() == 1;
+            } catch (SQLException e) { return false; }
+        }
         private static String encode(Account a) { return String.join("\t", b64(a.email()), b64(a.fullName()), b64(a.phone()), b64(a.address()), HexFormat.of().formatHex(a.salt()), HexFormat.of().formatHex(a.passwordHash())); }
         private static Account decode(String line) { String[] p = line.replaceFirst("^\\uFEFF", "").split("\\t", -1); if (p.length != 6) throw new IllegalArgumentException("Invalid account row"); return new Account(unb64(p[0]), unb64(p[1]), unb64(p[2]), unb64(p[3]), HexFormat.of().parseHex(p[4]), HexFormat.of().parseHex(p[5])); }
         private static String b64(String v) { return Base64.getUrlEncoder().withoutPadding().encodeToString(safe(v).getBytes(StandardCharsets.UTF_8)); }

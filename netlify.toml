@@ -2,7 +2,20 @@
   command = "node scripts/build-site.js"
   publish = "dist"
 
+[build.environment]
+  JAVA_API_URL = "https://vistar-ngo-java-api.onrender.com"
+
+[[redirects]]
+  from = "/"
+  to = "/index.html"
+  status = 200
+
 [[headers]]
   for = "/*.html"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
+  for = "/js/deploy-config.js"
   [headers.values]
     Cache-Control = "public, max-age=0, must-revalidate"

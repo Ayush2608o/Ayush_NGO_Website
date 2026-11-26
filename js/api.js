@@ -13,7 +13,7 @@ const localApiBase = LOCAL_HOSTS.has(window.location.hostname)
 const API_CONFIG = {
   BASE_URL: window.AYUSH_API_BASE_URL
     ? `${window.AYUSH_API_BASE_URL.replace(/\/+$/, "")}/api`
-    : (window.location.port === "8085" ? "/api" : (LOCAL_HOSTS.has(window.location.hostname) ? localApiBase : (window.location.port ? "/api" : localApiBase))),
+    : (window.location.port || !LOCAL_HOSTS.has(window.location.hostname) ? "/api" : localApiBase),
   REMOTE: Boolean(window.AYUSH_API_BASE_URL),
   TIMEOUT_MS: 2000
 };
@@ -217,10 +217,6 @@ function processDonation(donationData) {
   return postApiRequest("/payment/order", donationData);
 }
 
-function verifyDonationPayment(paymentData) {
-  return postApiRequest("/payment/verify", paymentData);
-}
-
 function getPaymentConfig() {
   return getApiRequest("/payment/config");
 }
@@ -246,7 +242,6 @@ window.AyushAPI = {
   getNewsData,
   submitContactMessage,
   processDonation,
-  verifyDonationPayment,
   getPaymentConfig,
   submitVolunteerApplication,
   submitNewsletterSubscription

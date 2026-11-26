@@ -4,14 +4,18 @@ services:
     runtime: docker
     plan: starter
     dockerfilePath: ./backend/Dockerfile
-    dockerContext: ./backend
+    dockerContext: .
     healthCheckPath: /api/health
     envVars:
       - key: FRONTEND_ORIGIN
         value: https://ayushngo.netlify.app
-      - key: RAZORPAY_KEY_ID
+      - key: PAYU_KEY
         sync: false
-      - key: RAZORPAY_KEY_SECRET
+      - key: PAYU_SALT
+        sync: false
+      - key: PAYU_MODE
+        value: test
+      - key: PUBLIC_API_URL
         sync: false
     disk:
       name: ngo-data
